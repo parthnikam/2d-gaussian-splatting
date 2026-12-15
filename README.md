@@ -210,3 +210,101 @@ If you find our code or paper helps, please consider citing:
     doi       = {10.1145/3641519.3657428}
 }
 ```
+
+---
+
+## Local Setup, VGGT Converter, and Run Notes
+
+Notes for running 2DGS in the `sam` conda environment (`aarch64`, NVIDIA GB10, CUDA 13.0, PyTorch `2.14.1+cu130`, Open3D `0.20.0`, `trimesh 5.2.5`) on VGGT reconstructions.
+
+### 1. Submodule Initialization, Fixes, and Build
+```bash
+cd /home/cv/Public/ceam/2dgs
+git submodule update --init --recursive
+pip install --no-input plyfile scikit-image scipy matplotlib mediapy
+```
+
+Two compatibility updates were applied locally before compiling and extracting meshes:
+1. **`submodules/diff-surfel-rasterization/cuda_rasterizer/rasterizer_impl.h`**: Added `#include <cstdint>` for `std::uintptr_t`, `uint32_t`, and `uint64_t` under C++20/CUDA 13.0, then compiled both CUDA extensions without build isolation:
+   ```bash
+   cd /home/cv/Public/ceam/2dgs
+   pip install --no-build-isolation --no-input submodules/simple-knn submodules/diff-surfel-rasterization
+   ```
+2. **`utils/mesh_utils.py`**:
+   - `extract_mesh_bounded`: switched from `o3d.pipelines.integration.ScalableTSDFVolume` (which returns empty `0`-vertex meshes on `open3d 0.20.0` `aarch64`) to `o3d.t.geometry.VoxelBlockGrid`.
+   - `extract_mesh_unbounded`: replaced `mesh.as_open3d` (removed in `trimesh 5.2.5`) with direct `o3d.geometry.TriangleMesh` construction.
+
+### 2. Convert VGGT Output + Video to COLMAP Format (`vggt_to_colmap.py`)
+Extracts the `150` `518x294` frames from `output.mp4` into `images/` and writes `sparse/0/{cameras.txt,images.txt,points3D.ply}` (`PINHOLE` cameras and voxel-downsampled `pointcloud.pcd`):
+```bash
+cd /home/cv/Public/ceam/2dgs
+python3 vggt_to_colmap.py \
+  --vggt_dir /home/cv/Downloads/videos/house/output \
+  --video /home/cv/Downloads/videos/house/output.mp4 \
+  --output /home/cv/Downloads/videos/house/colmap_2dgs
+```
+*(You can also pass `--images_dir` if `518x294` frames are already saved, and adjust `--voxel_size` / `--max_points`, default `0.005` / `250000`.)*
+
+### 3. Training (`train.py`)
+Trained for `30,000` iterations (`22m44s`, `1,240,646` Gaussians, final `L1=0.0473`, `PSNR=23.11`):
+```bash
+cd /home/cv/Public/ceam/2dgs
+python3 train.py \
+  -s /home/cv/Downloads/videos/house/colmap_2dgs \
+  -m /home/cv/Downloads/videos/house/output_2dgs \
+  --lambda_dist 10 \
+  --lambda_normal 0.05 \
+  --depth_ratio 0.0 \
+  --densify_grad_threshold 0.0006 \
+  --iterations 30000 \
+  --test_iterations 7000 15000 30000 \
+  --save_iterations 7000 15000 30000
+```
+*(Note: `--densify_grad_threshold 0.0006 --lambda_dist 10` prevented uncontrolled splitting across 150 walkthrough views; an earlier test with `0.0002` and `lambda_dist 100` reached 9.07M Gaussians by iteration 15k.)*
+
+### 4. Mesh Extraction (`render.py`)
+Note that VGGT's normalized scene depths span `~0.16–1.78`, while `render.py`'s auto-estimated bounding sphere radius is `0.25` (default `depth_trunc=0.50`), so pass `--depth_trunc 2.5` for bounded TSDF fusion or use `--unbounded`:
+
+```bash
+cd /home/cv/Public/ceam/2dgs
+
+# Bounded TSDF mesh extraction
+python3 render.py \
+  -m /home/cv/Downloads/videos/house/output_2dgs \
+  -s /home/cv/Downloads/videos/house/colmap_2dgs \
+  --skip_train --skip_test \
+  --voxel_size 0.0025 \
+  --depth_trunc 2.5
+
+# Unbounded TSDF mesh extraction
+python3 render.py \
+  -m /home/cv/Downloads/videos/house/output_2dgs \
+  -s /home/cv/Downloads/videos/house/colmap_2dgs \
+  --skip_train --skip_test \
+  --unbounded \
+  --mesh_res 1024
+```
+
+Observed outputs in `/home/cv/Downloads/videos/house/output_2dgs/train/ours_30000/`:
+- `fuse.ply`: `1,401,191` vertices, `2,563,398` triangles (vertex-colored)
+- `fuse_post.ply`: `1,294,212` vertices, `2,475,277` triangles (floater-pruned)
+- `fuse_unbounded.ply`: `6,001,892` vertices, `13,324,452` triangles
+- `fuse_unbounded_post.ply`: `5,838,221` vertices, `11,680,504` triangles
+
+### 5. Bake 4K UV Textures onto the 2DGS Mesh (`vggt/bake_texture.py`)
+```bash
+cd /home/cv/Public/ceam/vggt
+python3 bake_texture.py \
+  --input /home/cv/Downloads/videos/house/output_tsdf \
+  --mesh /home/cv/Downloads/videos/house/output_2dgs/train/ours_30000/fuse_post.ply \
+  --video /home/cv/Downloads/videos/house/output.mp4 \
+  --video_fps 1.0 \
+  --output_dir /home/cv/Downloads/videos/house/output_2dgs/train/ours_30000 \
+  --output_prefix textured_mesh \
+  --tex_size 4096 \
+  --parallel_partitions 32 \
+  --skip_depth_check
+```
+Outputs (`4096x4096` UV atlas, `8,810` charts, `92.2%` multi-view 4K projected, `1,438,422` seam-split vertices, `2,474,829` faces):
+- `textured_mesh.glb` (`97M`, self-contained viewer file)
+- `textured_mesh.obj` (`273M`) + `textured_mesh.mtl` + `textured_mesh.png` (`25M`)

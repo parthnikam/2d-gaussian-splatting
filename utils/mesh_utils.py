@@ -173,31 +173,52 @@ class GaussianExtractor(object):
         print(f'sdf_trunc: {sdf_trunc}')
         print(f'depth_truc: {depth_trunc}')
 
-        volume = o3d.pipelines.integration.ScalableTSDFVolume(
-            voxel_length= voxel_size,
-            sdf_trunc=sdf_trunc,
-            color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8
+        # Use Open3D's sparse VoxelBlockGrid instead of legacy ScalableTSDFVolume, which
+        # produces empty meshes on open3d 0.20.0 aarch64.
+        trunc_mult = float(sdf_trunc) / float(voxel_size)
+        vbg = o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight", "color"),
+            attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
+            attr_channels=((1,), (1,), (3,)),
+            voxel_size=float(voxel_size),
+            block_resolution=16,
+            block_count=100000,
+            device=o3d.core.Device("CPU:0"),
         )
 
         for i, cam_o3d in tqdm(enumerate(to_cam_open3d(self.viewpoint_stack)), desc="TSDF integration progress"):
             rgb = self.rgbmaps[i]
-            depth = self.depthmaps[i]
-            
+            depth = self.depthmaps[i].clone()
+
             # if we have mask provided, use it
             if mask_backgrond and (self.viewpoint_stack[i].gt_alpha_mask is not None):
                 depth[(self.viewpoint_stack[i].gt_alpha_mask < 0.5)] = 0
 
-            # make open3d rgbd
-            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                o3d.geometry.Image(np.asarray(np.clip(rgb.permute(1,2,0).cpu().numpy(), 0.0, 1.0) * 255, order="C", dtype=np.uint8)),
-                o3d.geometry.Image(np.asarray(depth.permute(1,2,0).cpu().numpy(), order="C")),
-                depth_trunc = depth_trunc, convert_rgb_to_intensity=False,
-                depth_scale = 1.0
+            depth_np = np.ascontiguousarray(depth.squeeze(0).cpu().numpy(), dtype=np.float32)
+            depth_np = np.where(np.isfinite(depth_np) & (depth_np > 0.0), depth_np, 0.0).astype(np.float32)
+            color_np = np.ascontiguousarray(
+                np.clip(rgb.permute(1, 2, 0).cpu().numpy(), 0.0, 1.0), dtype=np.float32
             )
 
-            volume.integrate(rgbd, intrinsic=cam_o3d.intrinsic, extrinsic=cam_o3d.extrinsic)
+            depth_t = o3d.t.geometry.Image(depth_np)
+            color_t = o3d.t.geometry.Image(color_np)
+            K_t = o3d.core.Tensor(np.asarray(cam_o3d.intrinsic.intrinsic_matrix, dtype=np.float64))
+            ext_t = o3d.core.Tensor(np.asarray(cam_o3d.extrinsic, dtype=np.float64))
 
-        mesh = volume.extract_triangle_mesh()
+            frustum_coords = vbg.compute_unique_block_coordinates(
+                depth_t, K_t, ext_t, depth_scale=1.0, depth_max=float(depth_trunc), trunc_voxel_multiplier=trunc_mult
+            )
+            if len(frustum_coords) == 0:
+                continue
+            vbg.integrate(
+                frustum_coords, depth_t, color_t, K_t, ext_t,
+                depth_scale=1.0, depth_max=float(depth_trunc), trunc_voxel_multiplier=trunc_mult
+            )
+
+        weight_thresh = 1.0 if len(self.viewpoint_stack) >= 3 else 0.0
+        mesh = vbg.extract_triangle_mesh(weight_threshold=weight_thresh).to_legacy()
+        if mesh.has_vertex_colors():
+            mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(np.asarray(mesh.vertex_colors), 0.0, 1.0))
         return mesh
 
     @torch.no_grad()
@@ -292,7 +313,10 @@ class GaussianExtractor(object):
         
         # coloring the mesh
         torch.cuda.empty_cache()
-        mesh = mesh.as_open3d
+        o3d_mesh = o3d.geometry.TriangleMesh()
+        o3d_mesh.vertices = o3d.utility.Vector3dVector(np.asarray(mesh.vertices, dtype=np.float64))
+        o3d_mesh.triangles = o3d.utility.Vector3iVector(np.asarray(mesh.faces, dtype=np.int32))
+        mesh = o3d_mesh
         print("texturing mesh ... ")
         _, rgbs = compute_unbounded_tsdf(torch.tensor(np.asarray(mesh.vertices)).float().cuda(), inv_contraction=None, voxel_size=voxel_size, return_rgb=True)
         mesh.vertex_colors = o3d.utility.Vector3dVector(rgbs.cpu().numpy())
